@@ -6,31 +6,38 @@
 - [x] Add docs and requirements
 
 ## Phase 1: Data Pipeline
-- [ ] Implement Alpha Vantage client in `src/data.py`
-- [ ] Add API key loading from environment variable
-- [ ] Implement OHLCV cleaning/validation
-- [ ] Add simple local CSV cache (optional)
+- [x] Implement Alpha Vantage client in `src/data.py`
+- [x] Add API key loading from environment variable
+- [x] Implement OHLCV cleaning/validation
+- [x] Add simple local CSV cache (optional)
 
 ## Phase 2: Features
-- [ ] Implement baseline time-series features in `src/features.py`
-- [ ] Handle NaN rows introduced by rolling windows
-- [ ] Define target: next 5-day return positive/negative
+- [x] Implement baseline time-series features in `src/features.py`
+- [x] Handle NaN rows introduced by rolling windows
+- [x] Define target: next 5-day return positive/negative
 
 ## Phase 3: Modeling
-- [ ] Implement train/evaluate split strategy
-- [ ] Train baseline classifier in `src/model.py`
-- [ ] Save/load model artifact (simple file-based)
+- [x] Implement train/evaluate split strategy
+- [x] Train baseline classifier in `src/model.py`
+- [x] Save/load model artifact (simple file-based)
+- [x] Add ticker-specific model artifact naming
+- [x] Add recency-decay sample weighting for long-history training
+- [x] Add configurable half-life parameter for decay weighting
+- [x] Compare weighted vs unweighted holdout performance
+- [x] Add PR-curve diagnostics for holdout set
+- [x] Tune classification threshold using best F1 on holdout set
+- [x] Surface training period and holdout period in model snapshot
 
 ## Phase 4: Prediction + Monitoring
-- [ ] Implement inference flow in `src/predict.py`
-- [ ] Implement trend/volatility status in `src/monitoring.py`
-- [ ] Connect outputs to Streamlit dashboard cards
+- [x] Implement inference flow in `src/predict.py`
+- [x] Implement trend/volatility status in `src/monitoring.py`
+- [x] Connect outputs to Streamlit dashboard cards
 
 ## Phase 5: Feedback
-- [ ] Implement local feedback append in `src/feedback.py`
-- [ ] Add basic validation and timestamping
+- [x] Implement local feedback append in `src/feedback.py`
+- [x] Add basic validation and timestamping
 
 ## Phase 6: Polish
-- [ ] Improve charts and UI copy
-- [ ] Add error handling and user-friendly messages
-- [ ] Add lightweight tests for core functions
+- [x] Improve charts and UI copy
+- [x] Add error handling and user-friendly messages
+- [x] Add lightweight tests for core functions
