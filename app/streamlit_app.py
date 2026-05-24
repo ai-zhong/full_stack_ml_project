@@ -79,10 +79,11 @@ def main() -> None:
 
     st.title("Stock Behavior Monitoring App")
     st.caption("MVP v1: adjusted-close pipeline, recency-weighted baseline model, and monitoring dashboard")
+    st.caption("Supported symbols include equities (e.g., AAPL) and metals (GOLD/SILVER or XAU/XAG).")
 
     with st.sidebar:
         st.header("Inputs")
-        ticker = st.text_input("Ticker", value="AAPL").strip().upper()
+        ticker = st.text_input("Ticker / Symbol", value="AAPL", help="Examples: AAPL, GOLD, SILVER, XAU, XAG").strip().upper()
         outputsize = st.selectbox("History Size (Chart)", options=["compact", "full"], index=0)
         use_cache = st.checkbox("Use Local Cache", value=True)
         save_cache = st.checkbox("Save to Local Cache", value=True)
@@ -171,6 +172,8 @@ def main() -> None:
         f"Using adjusted close as canonical close | rows={len(price_df)} | "
         f"range: {price_df['date'].min().date()} to {price_df['date'].max().date()}"
     )
+    if ticker in {"GOLD", "SILVER", "XAU", "XAG"}:
+        st.caption("Note: gold/silver history API provides close-only prices; open/high/low are mirrored from close for pipeline compatibility.")
 
     overview_tab, model_tab = st.tabs(["Overview", "Model Details"])
 
