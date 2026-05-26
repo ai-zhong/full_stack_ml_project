@@ -1,13 +1,4 @@
-"""Streamlit app for Stock Behavior Monitoring App.
-
-Phase 4+ implementation:
-- real data fetch and chart
-- monitoring status cards
-- model inference card
-- precision-recall curve + threshold tuning for F1
-- recency-decay weighted training
-- local feedback capture
-"""
+"""Streamlit app for Stock Behavior Monitoring App."""
 
 from __future__ import annotations
 
@@ -16,7 +7,6 @@ from pathlib import Path
 
 import pandas as pd
 import streamlit as st
-from sklearn.metrics import f1_score, precision_recall_curve
 
 # Make `src` importable when running `streamlit run app/streamlit_app.py`.
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -24,39 +14,26 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.append(str(PROJECT_ROOT))
 
 from src.data import DataPipelineError, fetch_stock_data
-from src.features import FeatureEngineeringError, build_features_and_target
+from src.features import FeatureEngineeringError
 from src.feedback import FeedbackError, save_feedback
-from src.model import ModelPipelineError, evaluate_model, save_model, train_baseline_model
+from src.model import (
+    DEFAULT_FIXED_CLASSIFICATION_THRESHOLD,
+    DEFAULT_RECENCY_HALF_LIFE_ROWS,
+    build_forward_performance_table,
+    build_model_ready_frame,
+    backfill_realized_outcomes,
+    generate_daily_prediction_table,
+    resolve_latest_model_snapshot_asof,
+    train_and_save_quarterly_models_for_symbol,
+)
 from src.monitoring import MonitoringError, recent_trend_status, volatility_status
 from src.predict import PredictionError, predict_next_5d_direction
 
 
-def _best_f1_threshold(y_true: pd.Series, y_prob: pd.Series) -> tuple[float, float, pd.DataFrame]:
-    """Find threshold with best F1 using precision-recall curve points."""
-    precision, recall, thresholds = precision_recall_curve(y_true, y_prob)
-
-    pr_table = pd.DataFrame(
-        {
-            "threshold": thresholds,
-            "precision": precision[:-1],
-            "recall": recall[:-1],
-        }
-    )
-
-    pr_table["f1"] = (
-        2 * pr_table["precision"] * pr_table["recall"]
-    ) / (pr_table["precision"] + pr_table["recall"])
-    pr_table["f1"] = pr_table["f1"].fillna(0.0)
-
-    best_row = pr_table.loc[pr_table["f1"].idxmax()]
-    best_threshold = float(best_row["threshold"])
-    best_f1 = float(best_row["f1"])
-
-    return best_threshold, best_f1, pr_table
+METAL_SYMBOLS = {"GOLD", "SILVER", "XAU", "XAG"}
 
 
 def _render_error(stage: str, exc: Exception) -> None:
-    """Render user-friendly actionable error messages."""
     st.error(f"{stage} failed")
     st.caption(str(exc))
     st.info(
@@ -66,35 +43,56 @@ def _render_error(stage: str, exc: Exception) -> None:
 
 
 def _build_chart_frame(price_df: pd.DataFrame) -> pd.DataFrame:
-    """Build a small chart dataset with moving average context."""
     chart_df = price_df[["date", "close"]].copy()
     chart_df["ma_20"] = chart_df["close"].rolling(20).mean()
     chart_df["ma_50"] = chart_df["close"].rolling(50).mean()
     return chart_df.set_index("date")
 
 
-def main() -> None:
-    """Render app layout and core flows."""
-    st.set_page_config(page_title="Stock Behavior Monitoring App", layout="wide")
+def _feature_importance_from_model(model, feature_names: list[str]) -> pd.DataFrame:
+    if not hasattr(model, "coef_"):
+        return pd.DataFrame(columns=["feature", "coefficient", "importance"])
 
+    coefs = model.coef_
+    if coefs is None or len(coefs) == 0:
+        return pd.DataFrame(columns=["feature", "coefficient", "importance"])
+
+    coef_vec = coefs[0]
+    if len(coef_vec) != len(feature_names):
+        return pd.DataFrame(columns=["feature", "coefficient", "importance"])
+
+    fi = pd.DataFrame(
+        {
+            "feature": feature_names,
+            "coefficient": coef_vec,
+            "importance": abs(coef_vec),
+        }
+    ).sort_values("importance", ascending=False)
+    return fi
+
+
+def main() -> None:
+    st.set_page_config(page_title="Stock Behavior Monitoring App", layout="wide")
     st.title("Stock Behavior Monitoring App")
-    st.caption("MVP v1: adjusted-close pipeline, recency-weighted baseline model, and monitoring dashboard")
-    st.caption("Supported symbols include equities (e.g., AAPL) and metals (GOLD/SILVER or XAU/XAG).")
+    st.caption("Current policy: per-symbol 5Y trailing training, quarterly retrain, fixed threshold 0.5.")
 
     with st.sidebar:
         st.header("Inputs")
-        ticker = st.text_input("Ticker / Symbol", value="AAPL", help="Examples: AAPL, GOLD, SILVER, XAU, XAG").strip().upper()
+        ticker = st.selectbox(
+            "Ticker / Symbol",
+            options=["AAPL", "GOLD", "SILVER", "XAU", "XAG"],
+            index=0,
+            help="Select one of the currently supported symbols.",
+        )
         outputsize = st.selectbox("History Size (Chart)", options=["compact", "full"], index=0)
         use_cache = st.checkbox("Use Local Cache", value=True)
         save_cache = st.checkbox("Save to Local Cache", value=True)
-
-        st.header("Recency Weighting")
         use_recency_weighting = st.checkbox("Use Exponential Decay Weights", value=True)
         half_life_rows = st.slider(
             "Half-Life (rows)",
             min_value=30,
             max_value=1000,
-            value=252,
+            value=DEFAULT_RECENCY_HALF_LIFE_ROWS,
             step=10,
             disabled=not use_recency_weighting,
         )
@@ -104,66 +102,45 @@ def main() -> None:
         return
 
     try:
-        # Display dataset (driven by user-selected history size).
         price_df = fetch_stock_data(
             ticker=ticker,
             outputsize=outputsize,
             use_cache=use_cache,
             save_cache=save_cache,
         )
-    except DataPipelineError as exc:
-        _render_error("Data fetch", exc)
-        return
-
-    try:
-        # Model training/evaluation dataset (always full-history for stable model behavior).
         full_price_df = fetch_stock_data(
             ticker=ticker,
             outputsize="full",
             use_cache=True,
             save_cache=True,
         )
-        full_model_df = build_features_and_target(full_price_df)
-
-        bundle = train_baseline_model(
-            full_model_df,
-            test_size=0.2,
-            use_recency_weighting=use_recency_weighting,
-            half_life_rows=half_life_rows,
-        )
-        model = bundle["model"]
-        metrics = evaluate_model(model, bundle["x_test"], bundle["y_test"])
-
-        # Persist updated model artifact for this ticker.
-        model_path = save_model(model, ticker=ticker)
-    except (DataPipelineError, FeatureEngineeringError, ModelPipelineError) as exc:
-        _render_error("Model pipeline", exc)
+        full_model_df = build_model_ready_frame(full_price_df)
+    except (DataPipelineError, FeatureEngineeringError) as exc:
+        _render_error("Data/feature pipeline", exc)
         return
 
     try:
-        pred_model_df = build_features_and_target(price_df)
+        snapshot_registry = train_and_save_quarterly_models_for_symbol(
+            full_model_df,
+            symbol=ticker,
+            use_recency_weighting=use_recency_weighting,
+            half_life_rows=half_life_rows,
+        )
+        latest_pred_date = pd.to_datetime(full_model_df["date"]).max()
+        latest_snapshot = resolve_latest_model_snapshot_asof(
+            symbol=ticker,
+            as_of_date=latest_pred_date,
+        )
+        model = latest_snapshot["model"]
+    except Exception as exc:  # noqa: BLE001
+        _render_error("Quarterly model snapshot pipeline", exc)
+        return
+
+    try:
+        pred_model_df = build_model_ready_frame(price_df)
     except FeatureEngineeringError as exc:
         _render_error("Prediction feature pipeline", exc)
         return
-
-    if not hasattr(model, "predict_proba"):
-        _render_error("Model inference", RuntimeError("Model does not support probability prediction."))
-        return
-
-    y_prob = model.predict_proba(bundle["x_test"])[:, 1]
-    best_threshold, best_f1, pr_table = _best_f1_threshold(bundle["y_test"], y_prob)
-
-    with st.sidebar:
-        st.header("Threshold")
-        threshold = st.slider(
-            "Positive Class Threshold",
-            min_value=0.0,
-            max_value=1.0,
-            value=float(round(best_threshold, 3)),
-            step=0.001,
-        )
-        st.caption(f"Best F1 threshold (holdout): {best_threshold:.3f}")
-        st.caption(f"Best holdout F1: {best_f1:.3f}")
 
     st.subheader("Price Trend")
     chart_df = _build_chart_frame(price_df)
@@ -172,8 +149,11 @@ def main() -> None:
         f"Using adjusted close as canonical close | rows={len(price_df)} | "
         f"range: {price_df['date'].min().date()} to {price_df['date'].max().date()}"
     )
-    if ticker in {"GOLD", "SILVER", "XAU", "XAG"}:
-        st.caption("Note: gold/silver history API provides close-only prices; open/high/low are mirrored from close for pipeline compatibility.")
+    if ticker in METAL_SYMBOLS:
+        st.caption(
+            "Note: gold/silver history API provides close-only prices; "
+            "open/high/low are mirrored from close for pipeline compatibility."
+        )
 
     overview_tab, model_tab = st.tabs(["Overview", "Model Details"])
 
@@ -183,8 +163,7 @@ def main() -> None:
         with col1:
             st.subheader("Recent Trend")
             try:
-                trend = recent_trend_status(price_df)
-                st.metric("Status", trend)
+                st.metric("Status", recent_trend_status(price_df))
             except MonitoringError as exc:
                 st.metric("Status", "Unavailable")
                 st.caption(str(exc))
@@ -192,8 +171,7 @@ def main() -> None:
         with col2:
             st.subheader("Volatility")
             try:
-                vol = volatility_status(price_df)
-                st.metric("Status", vol)
+                st.metric("Status", volatility_status(price_df))
             except MonitoringError as exc:
                 st.metric("Status", "Unavailable")
                 st.caption(str(exc))
@@ -204,66 +182,126 @@ def main() -> None:
                 pred = predict_next_5d_direction(
                     model=model,
                     latest_features=pred_model_df,
-                    positive_threshold=threshold,
+                    positive_threshold=DEFAULT_FIXED_CLASSIFICATION_THRESHOLD,
                 )
                 label = pred["prediction_label"]
                 conf = pred["confidence"]
                 prob = pred["probability_positive"]
-                conf_text = f"{conf:.2%}" if conf is not None else "N/A"
-                prob_text = f"{prob:.2%}" if prob is not None else "N/A"
                 st.metric("Direction", label)
-                st.caption(f"P(Positive): {prob_text}")
-                st.caption(f"Confidence: {conf_text}")
-                st.caption(f"Threshold used: {threshold:.3f}")
+                st.caption(f"P(Positive): {prob:.2%}" if prob is not None else "P(Positive): N/A")
+                st.caption(f"Confidence: {conf:.2%}" if conf is not None else "Confidence: N/A")
+                st.caption(f"Threshold used: {DEFAULT_FIXED_CLASSIFICATION_THRESHOLD:.3f} (fixed policy)")
             except PredictionError as exc:
                 st.metric("Direction", "Unavailable")
                 st.caption(str(exc))
 
+        st.subheader("Recent Trend Output Guide")
+        st.caption("Recent trend compares latest close vs 20-day moving average with a +/-1% sideways band.")
+        trend_guide = pd.DataFrame(
+            [
+                {
+                    "Output": "Uptrend",
+                    "Meaning": "Latest close is more than 1% above the 20-day moving average.",
+                },
+                {
+                    "Output": "Downtrend",
+                    "Meaning": "Latest close is more than 1% below the 20-day moving average.",
+                },
+                {
+                    "Output": "Sideways",
+                    "Meaning": "Latest close is within +/-1% of the 20-day moving average.",
+                },
+                {
+                    "Output": "Not enough data",
+                    "Meaning": "Fewer than ~20 usable rows are available for the trend calculation.",
+                },
+                {
+                    "Output": "Unavailable",
+                    "Meaning": "Input data is invalid or missing required fields.",
+                },
+            ]
+        )
+        st.dataframe(trend_guide, use_container_width=True, hide_index=True)
+
     with model_tab:
-        st.subheader("Model Snapshot")
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Accuracy", f"{metrics['accuracy']:.3f}")
-        m2.metric("Precision", f"{metrics['precision']:.3f}")
-        m3.metric("Recall", f"{metrics['recall']:.3f}")
+        st.subheader("Quarterly Snapshot Diagnostics")
+        st.caption("No validation/OOT split tuning. Evaluation uses forward realized outcomes only.")
 
-        y_pred_at_best = (y_prob >= best_threshold).astype(int)
-        holdout_f1 = f1_score(bundle["y_test"], y_pred_at_best, zero_division=0)
-        m4.metric("F1 @ Best Threshold", f"{holdout_f1:.3f}")
-
-        train_rows = len(bundle["x_train"])
-        test_rows = len(bundle["x_test"])
-        split_idx = train_rows
-
-        train_df = bundle["clean_df"]
-        train_start = train_df.iloc[0]["date"]
-        train_end = train_df.iloc[train_rows - 1]["date"]
-        holdout_start = train_df.iloc[split_idx]["date"]
-        holdout_end = train_df.iloc[-1]["date"]
-
-        st.caption(
-            f"Training data: full history for {ticker} | total={len(train_df)} | "
-            f"train={train_rows} | holdout={test_rows}"
+        snapshot_registry_sorted = snapshot_registry.sort_values("retrain_date", ascending=False).reset_index(
+            drop=True
         )
-        st.caption(
-            f"Train period: {pd.to_datetime(train_start).date()} to {pd.to_datetime(train_end).date()} | "
-            f"Holdout period: {pd.to_datetime(holdout_start).date()} to {pd.to_datetime(holdout_end).date()}"
+        snapshot_registry_latest5 = snapshot_registry_sorted.head(5)
+
+        st.dataframe(
+            snapshot_registry_latest5[
+                [
+                    "quarter_id",
+                    "retrain_date",
+                    "deploy_start",
+                    "deploy_end",
+                    "train_start",
+                    "train_end",
+                    "train_rows",
+                    "use_recency_weighting",
+                    "half_life_rows",
+                    "weight_min",
+                    "weight_max",
+                ]
+            ],
+            use_container_width=True,
+            hide_index=True,
         )
 
-        if bundle["use_recency_weighting"] and bundle["sample_weight_train"] is not None:
-            w = bundle["sample_weight_train"]
-            st.caption(
-                f"Recency weighting: ON (half-life={bundle['half_life_rows']} rows) | "
-                f"train weight min={w.min():.4f}, median={pd.Series(w).median():.4f}, max={w.max():.4f}"
-            )
+        try:
+            pred_table = generate_daily_prediction_table(full_model_df, symbol=ticker)
+            realized_table = backfill_realized_outcomes(pred_table, full_model_df)
+            forward_perf = build_forward_performance_table(realized_table)
+        except Exception as exc:  # noqa: BLE001
+            _render_error("Forward evaluation pipeline", exc)
+            return
+
+        matured_rows = int(realized_table["outcome_available"].sum())
+        total_rows = int(len(realized_table))
+        st.caption(
+            f"Forward-eval coverage: matured={matured_rows} / total_predictions={total_rows} | "
+            f"fixed threshold={DEFAULT_FIXED_CLASSIFICATION_THRESHOLD:.3f}"
+        )
+
+        st.subheader("Forward Performance by Model Quarter")
+        forward_perf_sorted = forward_perf.sort_values("model_quarter_id", ascending=False).reset_index(drop=True)
+        forward_perf_latest5 = forward_perf_sorted.head(5)
+        st.dataframe(
+            forward_perf_latest5.assign(
+                positive_rate=lambda d: (d["positive_rate"] * 100).round(2),
+                accuracy=lambda d: d["accuracy"].round(4),
+                precision=lambda d: d["precision"].round(4),
+                recall=lambda d: d["recall"].round(4),
+                f1=lambda d: d["f1"].round(4),
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        latest_snapshot_row = snapshot_registry_sorted.iloc[0]
+        st.caption(
+            f"Latest active snapshot: quarter={latest_snapshot_row['quarter_id']} | "
+            f"retrain_date={latest_snapshot_row['retrain_date']} | "
+            f"deploy={latest_snapshot_row['deploy_start']} to {latest_snapshot_row['deploy_end']}"
+        )
+
+        st.subheader("Feature Importance (Latest Active Snapshot)")
+        feature_cols = latest_snapshot.get("feature_cols", [])
+        fi_df = _feature_importance_from_model(model, feature_cols)
+        if fi_df.empty:
+            st.caption("Feature importance unavailable for this model type.")
         else:
-            st.caption("Recency weighting: OFF (all training rows weight=1)")
-
-        st.caption(f"Model artifact updated: {model_path}")
-
-        st.subheader("Precision-Recall Curve (Holdout)")
-        pr_plot = pr_table[["recall", "precision"]].sort_values("recall")
-        st.line_chart(pr_plot.set_index("recall")["precision"])
-        st.caption("X-axis: recall, Y-axis: precision")
+            st.bar_chart(fi_df.set_index("feature")["importance"])
+            st.dataframe(
+                fi_df[["feature", "coefficient", "importance"]].round(4),
+                use_container_width=True,
+                hide_index=True,
+            )
+            st.caption("Importance uses absolute logistic coefficients; coefficient sign indicates direction.")
 
     st.divider()
     st.subheader("Feedback")

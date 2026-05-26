@@ -1,13 +1,16 @@
-"""Feature engineering for time-series stock data.
+"""Feature engineering for time-series market data.
 
-Phase 2 implementation goals:
-- create baseline time-series features
-- handle NaN rows introduced by rolling windows
-- define next-5-day positive return target
+Expanded feature set includes:
+- lag returns
+- trend slope features
+- multi-window volatility
+- drawdown features
+- equity-only volume-aware features (safely neutralized for metals)
 """
 
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 
 REQUIRED_FEATURE_INPUT_COLUMNS = ["date", "open", "high", "low", "close", "volume"]
@@ -40,47 +43,81 @@ def _validate_base_input(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def build_time_series_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Create baseline time-series features.
+    """Create baseline + expanded time-series features.
 
-    Features added:
-    - daily_return: close-to-close percentage return
-    - ma_5: 5-day moving average of close
-    - ma_10: 10-day moving average of close
-    - vol_10: 10-day rolling std of daily_return
-    - price_to_ma_5: close / ma_5
-    - price_to_ma_10: close / ma_10
-
-    NaN handling:
-    - Rows with NaN values created by pct_change/rolling windows are dropped.
-
-    Args:
-        df: Clean OHLCV dataframe.
-
-    Returns:
-        DataFrame containing original columns + engineered feature columns.
+    Returns dataframe with original fields and engineered columns.
     """
     features_df = _validate_base_input(df)
 
-    # Core return and rolling statistics.
-    features_df["daily_return"] = features_df["close"].pct_change()
-    features_df["ma_5"] = features_df["close"].rolling(window=5).mean()
-    features_df["ma_10"] = features_df["close"].rolling(window=10).mean()
-    features_df["vol_10"] = features_df["daily_return"].rolling(window=10).std()
+    close = features_df["close"]
 
-    # Simple relative price features.
-    features_df["price_to_ma_5"] = features_df["close"] / features_df["ma_5"]
-    features_df["price_to_ma_10"] = features_df["close"] / features_df["ma_10"]
+    # Core returns
+    features_df["daily_return"] = close.pct_change()
+    features_df["ret_3d"] = close.pct_change(3)
+    features_df["ret_5d"] = close.pct_change(5)
+    features_df["ret_10d"] = close.pct_change(10)
+
+    # Trend levels
+    features_df["ma_5"] = close.rolling(window=5).mean()
+    features_df["ma_10"] = close.rolling(window=10).mean()
+    features_df["ma_20"] = close.rolling(window=20).mean()
+
+    # Volatility regimes
+    features_df["vol_5"] = features_df["daily_return"].rolling(window=5).std()
+    features_df["vol_10"] = features_df["daily_return"].rolling(window=10).std()
+    features_df["vol_20"] = features_df["daily_return"].rolling(window=20).std()
+
+    # Relative trend positioning
+    features_df["price_to_ma_5"] = close / features_df["ma_5"]
+    features_df["price_to_ma_10"] = close / features_df["ma_10"]
+    features_df["price_to_ma_20"] = close / features_df["ma_20"]
+
+    # Trend slope proxy
+    features_df["trend_slope_10_20"] = (features_df["ma_10"] - features_df["ma_20"]) / close
+
+    # Drawdown features
+    roll_max_20 = close.rolling(window=20).max()
+    roll_max_60 = close.rolling(window=60).max()
+    features_df["drawdown_20"] = (close / roll_max_20) - 1.0
+    features_df["drawdown_60"] = (close / roll_max_60) - 1.0
+
+    # Equity-only volume features; neutralized for metals (constant/zero volume).
+    vol = features_df["volume"]
+    volume_is_informative = bool(vol.nunique() > 1 and float(vol.std()) > 0)
+
+    if volume_is_informative:
+        vol_mean_20 = vol.rolling(window=20).mean()
+        vol_std_20 = vol.rolling(window=20).std().replace(0, np.nan)
+        features_df["volume_z_20"] = (vol - vol_mean_20) / vol_std_20
+        features_df["volume_z_20"] = features_df["volume_z_20"].fillna(0.0)
+
+        # Simple price-volume trend proxy.
+        features_df["pvt_5"] = (features_df["daily_return"] * vol).rolling(window=5).mean()
+    else:
+        features_df["volume_z_20"] = 0.0
+        features_df["pvt_5"] = 0.0
 
     feature_cols = [
         "daily_return",
+        "ret_3d",
+        "ret_5d",
+        "ret_10d",
         "ma_5",
         "ma_10",
+        "ma_20",
+        "vol_5",
         "vol_10",
+        "vol_20",
         "price_to_ma_5",
         "price_to_ma_10",
+        "price_to_ma_20",
+        "trend_slope_10_20",
+        "drawdown_20",
+        "drawdown_60",
+        "volume_z_20",
+        "pvt_5",
     ]
 
-    # Drop rows where rolling/pct_change produced NaN.
     features_df = features_df.dropna(subset=feature_cols).reset_index(drop=True)
 
     if features_df.empty:
@@ -92,22 +129,7 @@ def build_time_series_features(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def build_target_next_5d_positive(df: pd.DataFrame) -> pd.DataFrame:
-    """Create binary target for next 5-day return positivity.
-
-    Target logic:
-    - forward_return_5d = (close[t+5] / close[t]) - 1
-    - target_next_5d_positive = 1 if forward_return_5d > 0 else 0
-
-    NaN handling:
-    - Rows near the end where t+5 does not exist are removed.
-
-    Args:
-        df: Dataframe containing at least `date` and `close`
-            (can already include engineered features).
-
-    Returns:
-        Dataframe with added target columns.
-    """
+    """Create binary target for next 5-day return positivity."""
     if df is None or df.empty:
         raise FeatureEngineeringError("Input dataframe is empty.")
 
@@ -122,7 +144,6 @@ def build_target_next_5d_positive(df: pd.DataFrame) -> pd.DataFrame:
     target_df["forward_return_5d"] = (target_df["forward_close_5d"] / target_df["close"]) - 1.0
     target_df["target_next_5d_positive"] = (target_df["forward_return_5d"] > 0).astype(int)
 
-    # Last 5 rows cannot have a forward 5-day target.
     target_df = target_df.dropna(subset=["forward_return_5d"]).reset_index(drop=True)
 
     if target_df.empty:
