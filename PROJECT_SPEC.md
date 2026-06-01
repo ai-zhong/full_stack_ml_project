@@ -1,10 +1,13 @@
-# PROJECT_SPEC: Stock Behavior Monitoring App (MVP v1)
+# PROJECT_SPEC: Stock Behavior Monitoring App (MVP v1 + V2 Portfolio Workflow)
 
 ## 1) Objective
-Build a full-stack ML app that helps monitor short-term market behavior and predicts whether the next 5-day return is positive.
+Build a full-stack ML app that helps monitor short-term market behavior and supports portfolio decisions over a selected ticker group.
 
-## 2) Scope (Implemented MVP + Improvement Roadmap)
-The current project includes a functional MVP baseline with end-to-end flow:
+- v1 objective: predict whether the next 5-day return is positive for a single symbol.
+- v2 objective: train one pooled model for a selected ticker group and suggest adjusted portfolio weights.
+
+## 2) Scope (Implemented MVP + V2 Roadmap)
+The current project includes a functional MVP v1 baseline with end-to-end flow:
 - data ingestion from Alpha Vantage
 - data cleaning/validation
 - baseline feature engineering
@@ -12,43 +15,65 @@ The current project includes a functional MVP baseline with end-to-end flow:
 - Streamlit dashboard visualization and monitoring
 - local feedback persistence
 
-The project also tracks review-driven improvements in `TASKS.md` for incremental iteration (no full rewrite required).
+V2 roadmap extends the system from per-symbol prediction to a portfolio workflow:
+- pooled model training across selected tickers
+- weekly constrained weight suggestions
+- benchmark-aware backtesting and outperformance evaluation
 
 ## 3) End-to-End Flow
-1. User enters ticker/symbol in Streamlit.
-2. App fetches historical data from Alpha Vantage (equity or gold/silver endpoint).
-3. Data is cleaned and standardized to canonical `close` (adjusted close for equities).
-4. Baseline time-series features and target are generated.
-5. Baseline classifier trains and predicts next 5-day direction.
-6. Dashboard displays trend chart, status blocks, prediction, diagnostics, and feedback UI.
-7. Feedback is saved locally in structured CSV format.
+1. User selects ticker universe in Streamlit.
+2. App fetches historical data from Alpha Vantage for each selected ticker.
+3. Data is cleaned and standardized to canonical `close`.
+4. Feature and target pipeline builds model-ready rows per ticker.
+5. Rows are pooled into one training dataset and one shared model is trained per retrain date.
+6. Model scores map to adjusted weekly weights from equal-weight baseline under constraints.
+7. Dashboard displays trend/diagnostics, suggested weights, and strategy-vs-benchmark results.
+8. Feedback is saved locally in structured CSV format.
 
-## 4) Evaluation Protocol (Policy Direction)
-Current baseline uses chronological holdout diagnostics.
+## 4) Evaluation Protocol (V2 Vanilla Policy)
+Primary comparison target:
+- benchmark is a passive equal-weight portfolio of the same selected ticker universe.
 
-Planned upgrade (agreed policy):
-- use chronological `train/validation/OOT` split (`70/15/15`)
-- tune threshold and related decisions on `validation` only
-- reserve `OOT` strictly for final performance comparison
+Outperformance definition:
+- strategy excess return versus benchmark over matched tradable dates.
+- report both gross and cost-adjusted returns.
 
-This policy is intended to avoid OOT leakage into model-selection decisions.
+Minimum required metrics:
+- cumulative return
+- annualized return
+- annualized volatility
+- Sharpe ratio
+- max drawdown
+- turnover
+- hit rate versus benchmark periods
+- cumulative excess return
 
-## 5) Metals-Specific Data + Modeling Notes
-Alpha Vantage metals history endpoint differs from equity endpoint:
-- gold/silver API returns close-only daily prices (`price`)
-- pipeline maps this into OHLC-compatible structure for shared downstream processing
+Validation requirements:
+- strict no-leakage training and scoring (use only information available at rebalance time)
+- backtest and benchmark must use identical rebalance calendar and tradable dates
 
-Balancing objective for metals (next iteration):
-- threshold strategy should prioritize recall floor first (target recall >= 0.70),
-- then maximize precision subject to that recall floor.
+## 5) Portfolio Construction Policy (V2 Vanilla)
+- start from equal-weight baseline across selected tickers
+- apply model-driven tilt from equal weight
+- rebalance cadence: weekly
+- constraints:
+  - long-only
+  - per-ticker bounds: 5% to 25%
+  - full investment: weights sum to 100%
 
-## 6) Non-Functional Requirements
+## 6) Risk Controls and Critical Guardrails
+- apply transaction cost/slippage assumptions in performance reporting
+- monitor and report turnover to prevent unrealistic trading behavior
+- enforce no-leakage checks in data splits, model resolution, and forward return realization
+- maintain stable ticker-universe handling to reduce survivorship/selection bias
+
+## 7) Non-Functional Requirements
 - beginner-friendly code organization
 - clear module boundaries and readable docstrings
 - lightweight dependencies and local reproducibility
 - practical diagnostics in dashboard for model behavior review
 
-## 7) Out of Scope (Current)
+## 8) Out of Scope (Current)
 - advanced model families and large-scale hyperparameter search
 - production deployment/infrastructure hardening
 - external data warehouse or cloud database

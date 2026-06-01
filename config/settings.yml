@@ -1,0 +1,45 @@
+model:
+  algorithm: lightgbm
+  train_lookback_years: 5
+  retrain_cadence: quarterly
+  in_quarter_policy: freeze_model_and_threshold
+  fixed_threshold: 0.5
+  recency_weighting:
+    enabled: true
+    half_life_rows: 252
+  lightgbm_params:
+    n_estimators: 300
+    learning_rate: 0.05
+    num_leaves: 31
+    subsample: 0.9
+    colsample_bytree: 0.9
+    random_state: 42
+    n_jobs: -1
+  artifacts:
+    model_dir: outputs/models
+    pooled_registry_file: outputs/models/pooled_quarterly_model_registry.csv
+
+data:
+  selected_ticker_csv: data/selected_ticker_group.csv
+  cache_dir: data/cache
+  pull:
+    start_date: "2010-01-01"
+    new_ticker_mode: full_history
+    existing_ticker_mode: incremental_update_to_latest
+    prefer_cache_only: true
+  guardrails:
+    min_history_rows_per_ticker: 252
+    min_tickers_per_date: 1
+
+portfolio:
+  benchmark: equal_weight_same_universe
+  rebalance_cadence: weekly
+  long_only: true
+  min_weight_per_ticker: 0.05
+  max_weight_per_ticker: 0.25
+  weight_mapping: tilt_from_equal
+
+backtest:
+  benchmark_mode: equal_weight_same_universe
+  transaction_cost_bps: 10
+  slippage_bps: 0

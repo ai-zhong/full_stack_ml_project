@@ -14,6 +14,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.append(str(PROJECT_ROOT))
 
 from src.data import DataPipelineError, fetch_stock_data
+from src.config import load_settings
 from src.features import FeatureEngineeringError
 from src.feedback import FeedbackError, save_feedback
 from src.model import (
@@ -72,9 +73,16 @@ def _feature_importance_from_model(model, feature_names: list[str]) -> pd.DataFr
 
 
 def main() -> None:
+    cfg = load_settings("config/settings.yml")
+    v1_threshold = float(cfg["model"]["fixed_threshold"])
+    v1_half_life = int(cfg["model"]["recency_weighting"]["half_life_rows"])
+
     st.set_page_config(page_title="Stock Behavior Monitoring App", layout="wide")
     st.title("Stock Behavior Monitoring App")
-    st.caption("Current policy: per-symbol 5Y trailing training, quarterly retrain, fixed threshold 0.5.")
+    st.caption(
+        "Current policy: per-symbol 5Y trailing training, quarterly retrain, "
+        f"fixed threshold {v1_threshold:.2f} (from config/settings.yml)."
+    )
 
     with st.sidebar:
         st.header("Inputs")
@@ -92,7 +100,7 @@ def main() -> None:
             "Half-Life (rows)",
             min_value=30,
             max_value=1000,
-            value=DEFAULT_RECENCY_HALF_LIFE_ROWS,
+            value=v1_half_life if v1_half_life >= 30 else DEFAULT_RECENCY_HALF_LIFE_ROWS,
             step=10,
             disabled=not use_recency_weighting,
         )

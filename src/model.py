@@ -18,8 +18,10 @@ from typing import Any
 import joblib
 import numpy as np
 import pandas as pd
+from lightgbm import LGBMClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score
+from src.config import load_settings
 from src.features import build_features_and_target
 
 TARGET_COL = "target_next_5d_positive"
@@ -46,6 +48,7 @@ DEFAULT_FEATURE_COLS = [
 
 MODEL_DIR = Path("outputs") / "models"
 MODEL_REGISTRY_FILE = MODEL_DIR / "quarterly_model_registry.csv"
+POOLED_MODEL_REGISTRY_FILE = MODEL_DIR / "pooled_quarterly_model_registry.csv"
 
 DEFAULT_MODELING_SCOPE = "per_symbol"
 DEFAULT_TRAIN_LOOKBACK_YEARS = 5
@@ -70,6 +73,25 @@ def get_default_training_policy() -> dict[str, Any]:
         "fixed_threshold": DEFAULT_FIXED_CLASSIFICATION_THRESHOLD,
         "use_recency_weighting": DEFAULT_USE_RECENCY_WEIGHTING,
         "half_life_rows": DEFAULT_RECENCY_HALF_LIFE_ROWS,
+    }
+
+
+def get_v2_training_policy(config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Return V2 pooled-model policy from centralized config."""
+    cfg = config or load_settings()
+    model_cfg = cfg["model"]
+    data_cfg = cfg["data"]
+    return {
+        "modeling_scope": "pooled_group",
+        "algorithm": str(model_cfg["algorithm"]).lower(),
+        "train_lookback_years": int(model_cfg["train_lookback_years"]),
+        "retrain_cadence": str(model_cfg["retrain_cadence"]),
+        "in_quarter_policy": str(model_cfg["in_quarter_policy"]),
+        "fixed_threshold": float(model_cfg["fixed_threshold"]),
+        "use_recency_weighting": bool(model_cfg["recency_weighting"]["enabled"]),
+        "half_life_rows": int(model_cfg["recency_weighting"]["half_life_rows"]),
+        "lightgbm_params": dict(model_cfg.get("lightgbm_params", {})),
+        "selected_ticker_csv": str(data_cfg.get("selected_ticker_csv", "")),
     }
 
 
@@ -264,6 +286,13 @@ def _quarterly_model_filename(symbol: str, quarter_id: str) -> str:
     return f"{safe_symbol}_{safe_quarter}_baseline_logistic_regression.joblib"
 
 
+def _quarterly_pooled_model_filename(quarter_id: str) -> str:
+    safe_quarter = quarter_id.strip().upper()
+    if not safe_quarter:
+        raise ModelPipelineError("quarter_id is required.")
+    return f"POOLED_{safe_quarter}_lightgbm.joblib"
+
+
 def train_model_for_retrain_date(
     model_df: pd.DataFrame,
     retrain_date: str | pd.Timestamp,
@@ -312,6 +341,74 @@ def train_model_for_retrain_date(
         "half_life_rows": half_life_rows,
         "sample_weight_train": sample_weight_train,
         "fixed_threshold": DEFAULT_FIXED_CLASSIFICATION_THRESHOLD,
+    }
+
+
+def train_pooled_lightgbm_for_retrain_date(
+    model_df: pd.DataFrame,
+    retrain_date: str | pd.Timestamp,
+    feature_cols: list[str] | None = None,
+    target_col: str = TARGET_COL,
+    lookback_years: int = DEFAULT_TRAIN_LOOKBACK_YEARS,
+    use_recency_weighting: bool = DEFAULT_USE_RECENCY_WEIGHTING,
+    half_life_rows: int = DEFAULT_RECENCY_HALF_LIFE_ROWS,
+    lightgbm_params: dict[str, Any] | None = None,
+    fixed_threshold: float = DEFAULT_FIXED_CLASSIFICATION_THRESHOLD,
+) -> dict[str, Any]:
+    """Train one pooled LightGBM model snapshot using rows before retrain_date."""
+    feature_cols = feature_cols or DEFAULT_FEATURE_COLS
+    train_df = select_training_window_for_retrain(
+        model_df,
+        retrain_date=retrain_date,
+        lookback_years=lookback_years,
+        feature_cols=feature_cols,
+        target_col=target_col,
+    )
+
+    x_train = train_df[feature_cols].copy()
+    y_train = train_df[target_col].astype(int).copy()
+    if len(x_train) == 0 or y_train.nunique() < 2:
+        raise ModelPipelineError("Training window is invalid for pooled LightGBM classification.")
+
+    params = {
+        "n_estimators": 300,
+        "learning_rate": 0.05,
+        "num_leaves": 31,
+        "subsample": 0.9,
+        "colsample_bytree": 0.9,
+        "random_state": 42,
+        "n_jobs": -1,
+        "verbosity": -1,
+    }
+    if lightgbm_params:
+        params.update(lightgbm_params)
+    model = LGBMClassifier(**params)
+
+    sample_weight_train = None
+    if use_recency_weighting:
+        sample_weight_train = build_exponential_recency_weights(
+            n_rows=len(x_train),
+            half_life_rows=half_life_rows,
+        )
+        model.fit(x_train, y_train, sample_weight=sample_weight_train)
+    else:
+        model.fit(x_train, y_train)
+
+    return {
+        "model": model,
+        "train_df": train_df,
+        "x_train": x_train,
+        "y_train": y_train,
+        "feature_cols": feature_cols,
+        "target_col": target_col,
+        "retrain_date": pd.to_datetime(retrain_date),
+        "lookback_years": lookback_years,
+        "use_recency_weighting": use_recency_weighting,
+        "half_life_rows": half_life_rows,
+        "sample_weight_train": sample_weight_train,
+        "fixed_threshold": float(fixed_threshold),
+        "model_name": "lightgbm",
+        "model_params_json": json.dumps(params),
     }
 
 
@@ -376,6 +473,71 @@ def save_quarterly_model_snapshot(
     return row
 
 
+def save_quarterly_pooled_model_snapshot(
+    quarter_id: str,
+    deploy_start: str | pd.Timestamp,
+    deploy_end: str | pd.Timestamp,
+    bundle: dict[str, Any],
+    registry_path: Path = POOLED_MODEL_REGISTRY_FILE,
+    model_dir: Path = MODEL_DIR,
+) -> dict[str, Any]:
+    """Persist pooled quarterly model artifact + metadata row."""
+    if "model" not in bundle or bundle["model"] is None:
+        raise ModelPipelineError("Bundle must include a trained pooled model.")
+
+    model_dir.mkdir(parents=True, exist_ok=True)
+    model_filename = _quarterly_pooled_model_filename(quarter_id=quarter_id)
+    model_path = model_dir / model_filename
+    joblib.dump(bundle["model"], model_path)
+
+    train_df = bundle["train_df"]
+    train_start = pd.to_datetime(train_df["date"]).min()
+    train_end = pd.to_datetime(train_df["date"]).max()
+    w = bundle.get("sample_weight_train")
+    weight_min = float(np.min(w)) if w is not None and len(w) > 0 else None
+    weight_max = float(np.max(w)) if w is not None and len(w) > 0 else None
+
+    row = {
+        "scope": "pooled_group",
+        "quarter_id": quarter_id,
+        "retrain_date": pd.to_datetime(bundle["retrain_date"]).date().isoformat(),
+        "deploy_start": pd.to_datetime(deploy_start).date().isoformat(),
+        "deploy_end": pd.to_datetime(deploy_end).date().isoformat(),
+        "model_name": bundle.get("model_name", "lightgbm"),
+        "model_params_json": bundle.get("model_params_json", "{}"),
+        "model_path": str(model_path),
+        "train_start": train_start.date().isoformat(),
+        "train_end": train_end.date().isoformat(),
+        "train_rows": int(len(train_df)),
+        "train_unique_tickers": int(train_df["ticker"].nunique()) if "ticker" in train_df.columns else None,
+        "feature_cols_json": json.dumps(bundle["feature_cols"]),
+        "target_col": bundle["target_col"],
+        "fixed_threshold": float(bundle["fixed_threshold"]),
+        "use_recency_weighting": bool(bundle["use_recency_weighting"]),
+        "half_life_rows": int(bundle["half_life_rows"]),
+        "weight_min": weight_min,
+        "weight_max": weight_max,
+    }
+
+    if registry_path.exists():
+        reg = pd.read_csv(registry_path)
+    else:
+        reg = pd.DataFrame(columns=list(row.keys()))
+
+    if not reg.empty:
+        reg = reg[~(reg["quarter_id"] == row["quarter_id"])].copy()
+        reg = pd.concat([reg, pd.DataFrame([row])], ignore_index=True)
+    else:
+        reg = pd.DataFrame([row], columns=list(row.keys()))
+    reg["retrain_date"] = pd.to_datetime(reg["retrain_date"], errors="coerce")
+    reg = reg.sort_values(["retrain_date"]).reset_index(drop=True)
+    reg["retrain_date"] = reg["retrain_date"].dt.date.astype(str)
+    registry_path.parent.mkdir(parents=True, exist_ok=True)
+    reg.to_csv(registry_path, index=False)
+
+    return row
+
+
 def train_and_save_quarterly_models_for_symbol(
     model_df: pd.DataFrame,
     symbol: str,
@@ -420,6 +582,63 @@ def train_and_save_quarterly_models_for_symbol(
 
     if not saved_rows:
         raise ModelPipelineError("No quarterly model snapshots were created for this symbol.")
+
+    return pd.DataFrame(saved_rows)
+
+
+def train_and_save_quarterly_pooled_lightgbm_models(
+    pooled_model_df: pd.DataFrame,
+    config: dict[str, Any] | None = None,
+    feature_cols: list[str] | None = None,
+    target_col: str = TARGET_COL,
+    registry_path: Path | None = None,
+) -> pd.DataFrame:
+    """Train and persist one pooled LightGBM model per quarter."""
+    cfg = config or load_settings()
+    policy = get_v2_training_policy(cfg)
+    feature_cols = feature_cols or DEFAULT_FEATURE_COLS
+
+    clean_df = _validate_training_input(pooled_model_df, feature_cols, target_col)
+    schedule = build_quarter_schedule(clean_df)
+    lookback_years = int(policy["train_lookback_years"])
+    use_recency_weighting = bool(policy["use_recency_weighting"])
+    half_life_rows = int(policy["half_life_rows"])
+    fixed_threshold = float(policy["fixed_threshold"])
+    lightgbm_params = dict(policy.get("lightgbm_params", {}))
+    model_dir = Path(str(cfg["model"]["artifacts"]["model_dir"]))
+    reg_path = registry_path or Path(str(cfg["model"]["artifacts"]["pooled_registry_file"]))
+
+    saved_rows: list[dict[str, Any]] = []
+    for _, q in schedule.iterrows():
+        retrain_date = pd.to_datetime(q["retrain_date"])
+        try:
+            bundle = train_pooled_lightgbm_for_retrain_date(
+                clean_df,
+                retrain_date=retrain_date,
+                feature_cols=feature_cols,
+                target_col=target_col,
+                lookback_years=lookback_years,
+                use_recency_weighting=use_recency_weighting,
+                half_life_rows=half_life_rows,
+                lightgbm_params=lightgbm_params,
+                fixed_threshold=fixed_threshold,
+            )
+        except ModelPipelineError:
+            # Early quarters can fail due to insufficient history/class diversity.
+            continue
+
+        saved = save_quarterly_pooled_model_snapshot(
+            quarter_id=str(q["quarter_id"]),
+            deploy_start=q["deploy_start"],
+            deploy_end=q["deploy_end"],
+            bundle=bundle,
+            registry_path=reg_path,
+            model_dir=model_dir,
+        )
+        saved_rows.append(saved)
+
+    if not saved_rows:
+        raise ModelPipelineError("No pooled quarterly model snapshots were created.")
 
     return pd.DataFrame(saved_rows)
 

@@ -7,8 +7,14 @@ import unittest
 from pathlib import Path
 
 import pandas as pd
+from src.config import ConfigError, load_settings
 
-from src.data import clean_validate_ohlcv
+from src.data import (
+    DataPipelineError,
+    clean_validate_ohlcv,
+    load_selected_ticker_group,
+    prepare_group_data_from_selected_tickers,
+)
 from src.features import build_features_and_target, build_time_series_features
 from src.model import (
     ModelPipelineError,
@@ -21,6 +27,7 @@ from src.model import (
     resolve_latest_model_snapshot_asof,
     select_training_window_for_retrain,
     train_and_save_quarterly_models_for_symbol,
+    train_and_save_quarterly_pooled_lightgbm_models,
     train_baseline_model,
 )
 
@@ -67,6 +74,119 @@ class TestDataCleaning(unittest.TestCase):
         )
         out = clean_validate_ohlcv(df)
         self.assertTrue((out["close"] == out["adjusted_close"]).all())
+
+
+class TestConfig(unittest.TestCase):
+    def test_load_settings_valid(self) -> None:
+        cfg = load_settings("config/settings.yml")
+        self.assertIn("model", cfg)
+        self.assertEqual(str(cfg["model"]["algorithm"]).lower(), "lightgbm")
+
+    def test_load_settings_missing_required_section(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "bad.yml"
+            path.write_text("model: {}\n", encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                load_settings(path)
+
+
+class TestGroupDataPreparation(unittest.TestCase):
+    def test_load_selected_ticker_group_requires_columns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "selected_ticker_group.csv"
+            pd.DataFrame({"ticker": ["AAPL"]}).to_csv(path, index=False)
+            with self.assertRaises(DataPipelineError):
+                load_selected_ticker_group(path)
+
+    def test_selected_ticker_group_normalization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "selected_ticker_group.csv"
+            pd.DataFrame(
+                {
+                    "ticker": [" aapl ", "msft"],
+                    "date": ["2026-05-31", "2026-05-31"],
+                    "comments": ["SPY500", "SPY500"],
+                }
+            ).to_csv(path, index=False)
+            out = load_selected_ticker_group(path)
+            self.assertEqual(sorted(out["ticker"].tolist()), ["AAPL", "MSFT"])
+
+    def test_prepare_group_data_from_selected_tickers(self) -> None:
+        from src import data as data_module
+
+        original_fetch = data_module.fetch_and_update_full_history_cache
+        try:
+            def _fake_fetch(ticker: str, timeout_seconds: int = 20) -> pd.DataFrame:
+                base = _make_synthetic_price_df(n=240, start="2010-01-01")
+                return base
+
+            data_module.fetch_and_update_full_history_cache = _fake_fetch  # type: ignore[assignment]
+
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                csv_path = Path(tmp_dir) / "selected_ticker_group.csv"
+                pd.DataFrame(
+                    {
+                        "ticker": ["AAPL", "MSFT"],
+                        "date": ["2010-01-01", "2010-01-01"],
+                        "comments": ["SPY500", "SPY500"],
+                    }
+                ).to_csv(csv_path, index=False)
+
+                out = prepare_group_data_from_selected_tickers(
+                    selected_ticker_csv_path=csv_path,
+                    start_date="2010-01-01",
+                    min_history_rows_per_ticker=120,
+                    min_tickers_per_date=1,
+                )
+                self.assertIn("pooled_model_ready", out)
+                pooled = out["pooled_model_ready"]
+                self.assertGreater(len(pooled), 0)
+                self.assertTrue({"ticker", "target_next_5d_positive", "date"}.issubset(pooled.columns))
+                self.assertIn("coverage_by_date", out)
+                self.assertIn("dropped_tickers_short_history", out)
+        finally:
+            data_module.fetch_and_update_full_history_cache = original_fetch  # type: ignore[assignment]
+
+    def test_prepare_group_data_guardrails(self) -> None:
+        from src import data as data_module
+
+        original_fetch = data_module.fetch_and_update_full_history_cache
+        try:
+            def _fake_fetch(ticker: str, timeout_seconds: int = 20) -> pd.DataFrame:
+                if ticker == "SHORT":
+                    return _make_synthetic_price_df(n=80, start="2010-01-01")
+                if ticker == "LATE":
+                    return _make_synthetic_price_df(n=260, start="2010-07-01")
+                return _make_synthetic_price_df(n=260, start="2010-01-01")
+
+            data_module.fetch_and_update_full_history_cache = _fake_fetch  # type: ignore[assignment]
+
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                csv_path = Path(tmp_dir) / "selected_ticker_group.csv"
+                pd.DataFrame(
+                    {
+                        "ticker": ["AAPL", "MSFT", "SHORT", "LATE"],
+                        "date": ["2026-05-31", "2026-05-31", "2026-05-31", "2026-05-31"],
+                        "comments": ["SPY500", "SPY500", "SPY500", "SPY500"],
+                    }
+                ).to_csv(csv_path, index=False)
+
+                out = prepare_group_data_from_selected_tickers(
+                    selected_ticker_csv_path=csv_path,
+                    start_date="2010-01-01",
+                    min_history_rows_per_ticker=120,
+                    min_tickers_per_date=2,
+                )
+
+                # SHORT should be dropped for insufficient history.
+                dropped_short = set(out["dropped_tickers_short_history"]["ticker"].tolist())
+                self.assertIn("SHORT", dropped_short)
+
+                # Date guardrail should keep only dates where >=3 tickers are present.
+                min_cross = out["pooled_model_ready"].groupby("date")["ticker"].nunique().min()
+                self.assertGreaterEqual(int(min_cross), 2)
+        finally:
+            data_module.fetch_and_update_full_history_cache = original_fetch  # type: ignore[assignment]
 
 
 class TestFeatures(unittest.TestCase):
@@ -185,6 +305,21 @@ class TestModelQuarterlyPipeline(unittest.TestCase):
             self.assertGreater(int(realized_df["outcome_available"].sum()), 0)
             self.assertGreater(len(perf_df), 0)
             self.assertIn("accuracy", perf_df.columns)
+
+    def test_train_and_save_quarterly_pooled_lightgbm_models(self) -> None:
+        model_df = build_model_ready_frame(_make_synthetic_price_df(n=1300, start="2021-01-01"))
+        model_df["ticker"] = "AAPL"
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cfg = load_settings("config/settings.yml")
+            cfg["model"]["artifacts"]["model_dir"] = str(Path(tmp_dir) / "models")
+            cfg["model"]["artifacts"]["pooled_registry_file"] = str(Path(tmp_dir) / "pooled_registry.csv")
+            rows = train_and_save_quarterly_pooled_lightgbm_models(
+                pooled_model_df=model_df,
+                config=cfg,
+            )
+            self.assertGreater(len(rows), 0)
+            self.assertIn("model_path", rows.columns)
+            self.assertTrue(Path(cfg["model"]["artifacts"]["pooled_registry_file"]).exists())
 
 
 class TestFeedback(unittest.TestCase):

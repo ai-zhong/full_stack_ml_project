@@ -1,23 +1,41 @@
-# Stock Behavior Monitoring App (MVP v1)
+# Stock Behavior Monitoring App (MVP v1 + V2 Workflow Plan)
 
-A Streamlit-based machine learning portfolio project for monitoring short-horizon market behavior and generating a baseline direction signal for the next 5-day return.
+A Streamlit-based machine learning portfolio project for monitoring short-horizon market behavior and generating baseline predictive signals.
 
 ## Current State
 
-This repository currently includes a working MVP baseline with:
+This repository currently includes a working MVP v1 baseline with:
 - multi-asset ingestion from Alpha Vantage:
   - equities (example: `AAPL`)
   - metals (`GOLD`, `SILVER`, `XAU`, `XAG`)
 - adjusted-close canonicalization (`close` standardized to adjusted close)
 - baseline time-series features and binary target construction
 - recency-weighted logistic regression baseline model
-- model artifact save/load by ticker/symbol
+- quarterly model snapshot pipeline and as-of model resolver
 - Streamlit dashboard with:
   - input controls and trend chart
   - monitoring status blocks
   - threshold-aware prediction output
-  - PR diagnostics and feature importance display
+  - diagnostics and feature importance display
   - local feedback capture to CSV
+
+## V2 Workflow Direction (Planned)
+
+V2 moves from per-symbol modeling to a group-ticker portfolio workflow:
+- train one pooled model across a selected ticker group
+- produce weekly adjusted portfolio weights from model scores
+- evaluate against a passive equal-weight benchmark of the same ticker universe
+
+Locked vanilla V2 assumptions:
+- rebalance cadence: weekly
+- benchmark: equal-weight same-universe portfolio
+- weight construction: tilt from equal weight
+- constraints: long-only, per-ticker weight bounds `5%` to `25%`, total weight = `100%`
+
+Validation requirement for V2:
+- outperformance claims require a cost-adjusted, strict no-leakage backtest
+
+Detailed V2 checklist is tracked in `TASKS_v2.md`.
 
 ## Quick Start
 
@@ -56,11 +74,12 @@ pip install -r requirements.txt scikit-learn==1.8.0
 ├── README.md
 ├── PROJECT_SPEC.md
 ├── TASKS.md
+├── TASKS_v2.md
 ├── requirements.txt
 └── .gitignore
 ```
 
-## Modeling Policy (Current Target)
+## Modeling Policy (Current v1)
 
 - modeling scope: per-symbol
 - target: next 5-day return direction (positive vs negative)
