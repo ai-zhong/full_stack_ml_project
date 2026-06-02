@@ -6,8 +6,16 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 from src.config import ConfigError, load_settings
+from src.backtest import (
+    build_daily_signal_table_from_pooled_predictions,
+    compute_period_returns_from_prices,
+    run_weekly_backtest,
+    summarize_backtest_metrics,
+)
+from src.tuning import TuningError, _validation_slice_from_training_window
 
 from src.data import (
     DataPipelineError,
@@ -29,6 +37,14 @@ from src.model import (
     train_and_save_quarterly_models_for_symbol,
     train_and_save_quarterly_pooled_lightgbm_models,
     train_baseline_model,
+)
+from src.portfolio import (
+    PortfolioError,
+    build_equal_weight_baseline,
+    build_rebalance_weight_table,
+    select_top_quantile_scores,
+    build_tilted_weights_from_scores,
+    build_weekly_rebalance_dates,
 )
 
 try:
@@ -241,6 +257,233 @@ class TestModelWeights(unittest.TestCase):
         )
         self.assertIsNotNone(bundle["model"])
         self.assertIsNotNone(bundle["sample_weight_train"])
+
+
+class TestPortfolioConstruction(unittest.TestCase):
+    def test_equal_weight_baseline_sums_to_one(self) -> None:
+        out = build_equal_weight_baseline(["AAPL", "MSFT", "NVDA", "AMZN"])
+        self.assertEqual(len(out), 4)
+        self.assertAlmostEqual(float(out["baseline_weight"].sum()), 1.0, places=8)
+
+    def test_tilted_weights_respect_bounds_and_sum(self) -> None:
+        scores = pd.DataFrame(
+            {
+                "ticker": ["AAPL", "MSFT", "NVDA", "AMZN"],
+                "score": [0.9, 0.6, 0.4, 0.1],
+            }
+        )
+        out = build_tilted_weights_from_scores(
+            scores,
+            min_weight=0.05,
+            max_weight=0.50,
+            tilt_strength=0.25,
+        )
+        self.assertAlmostEqual(float(out["suggested_weight"].sum()), 1.0, places=8)
+        self.assertTrue((out["suggested_weight"] >= 0.05 - 1e-9).all())
+        self.assertTrue((out["suggested_weight"] <= 0.50 + 1e-9).all())
+
+    def test_weekly_rebalance_weight_table(self) -> None:
+        dates = pd.to_datetime(
+            [
+                "2026-01-05",
+                "2026-01-06",
+                "2026-01-12",
+                "2026-01-13",
+            ]
+        )
+        rows = []
+        for d in dates:
+            rows.extend(
+                [
+                    {"date": d, "ticker": "AAPL", "score": 0.8},
+                    {"date": d, "ticker": "MSFT", "score": 0.6},
+                    {"date": d, "ticker": "NVDA", "score": 0.4},
+                    {"date": d, "ticker": "AMZN", "score": 0.2},
+                ]
+            )
+        sig = pd.DataFrame(rows)
+        cfg = load_settings("config/settings.yml")
+        cfg["portfolio"]["min_weight_per_ticker"] = 0.05
+        cfg["portfolio"]["max_weight_per_ticker"] = 0.60
+        cfg["portfolio"]["tilt_strength"] = 0.20
+        out = build_rebalance_weight_table(sig, config=cfg)
+        self.assertIn("rebalance_date", out.columns)
+        self.assertGreater(len(out), 0)
+        for _, g in out.groupby("rebalance_date"):
+            self.assertAlmostEqual(float(g["suggested_weight"].sum()), 1.0, places=8)
+
+    def test_weekly_rebalance_dates(self) -> None:
+        sig = pd.DataFrame(
+            {
+                "date": ["2026-01-05", "2026-01-06", "2026-01-12", "2026-01-13"],
+                "ticker": ["AAPL", "AAPL", "AAPL", "AAPL"],
+                "score": [0.1, 0.2, 0.3, 0.4],
+            }
+        )
+        dates = build_weekly_rebalance_dates(sig)
+        self.assertEqual(len(dates), 2)
+
+    def test_infeasible_bounds_raise(self) -> None:
+        with self.assertRaises(PortfolioError):
+            build_tilted_weights_from_scores(
+                pd.DataFrame({"ticker": ["AAPL", "MSFT"], "score": [0.7, 0.3]}),
+                min_weight=0.6,
+                max_weight=0.8,
+            )
+
+    def test_select_top_quantile_scores(self) -> None:
+        df = pd.DataFrame(
+            {
+                "ticker": [f"T{i:03d}" for i in range(100)],
+                "score": list(np.linspace(0.0, 1.0, 100)),
+            }
+        )
+        sel = select_top_quantile_scores(df, top_quantile=0.20)
+        self.assertEqual(len(sel), 20)
+        self.assertGreaterEqual(float(sel["score"].min()), float(df["score"].quantile(0.80)) - 1e-9)
+
+    def test_weekly_rebalance_quantile_activation(self) -> None:
+        dates = pd.to_datetime(["2026-01-05", "2026-01-12"])
+        rows = []
+        for d in dates:
+            for i in range(60):
+                rows.append({"date": d, "ticker": f"T{i:03d}", "score": float(i) / 60.0})
+        sig = pd.DataFrame(rows)
+        cfg = load_settings("config/settings.yml")
+        cfg["portfolio"]["min_weight_per_ticker"] = 0.0
+        cfg["portfolio"]["max_weight_per_ticker"] = 0.2
+        cfg["portfolio"]["quantile_selection"]["enabled"] = True
+        cfg["portfolio"]["quantile_selection"]["activation_universe_size"] = 50
+        cfg["portfolio"]["quantile_selection"]["top_quantile"] = 0.20
+        out = build_rebalance_weight_table(sig, config=cfg)
+        for _, g in out.groupby("rebalance_date"):
+            # Top 20% of 60 => 12 names
+            self.assertEqual(len(g), 12)
+            self.assertAlmostEqual(float(g["suggested_weight"].sum()), 1.0, places=8)
+
+
+class TestBacktest(unittest.TestCase):
+    def test_compute_period_returns_from_prices(self) -> None:
+        px = _make_synthetic_price_df(n=40, start="2026-01-01")
+        px["ticker"] = "AAPL"
+        # duplicate for second ticker with slight shift
+        px2 = px.copy()
+        px2["ticker"] = "MSFT"
+        px2["close"] = px2["close"] * 1.01
+        stacked = pd.concat([px, px2], ignore_index=True)
+        dates = sorted(pd.to_datetime(stacked["date"]).drop_duplicates().tolist())
+        rb = [dates[5], dates[12], dates[19]]
+        out = compute_period_returns_from_prices(stacked, rb)
+        self.assertGreater(len(out), 0)
+        self.assertIn("period_return", out.columns)
+
+    def test_run_weekly_backtest_and_summary(self) -> None:
+        # Build synthetic stacked prices
+        dates = pd.date_range("2026-01-01", periods=60, freq="D")
+        rows = []
+        for t, base in [("AAPL", 100.0), ("MSFT", 120.0), ("NVDA", 80.0), ("AMZN", 90.0)]:
+            close = pd.Series(base + np.arange(len(dates)) * 0.2)
+            df = pd.DataFrame(
+                {
+                    "date": dates,
+                    "open": close + 0.1,
+                    "high": close + 0.4,
+                    "low": close - 0.4,
+                    "close": close,
+                    "volume": 1000,
+                    "ticker": t,
+                }
+            )
+            rows.append(df)
+        stacked = pd.concat(rows, ignore_index=True)
+
+        # Daily signal table
+        sig_rows = []
+        for d in dates:
+            sig_rows.extend(
+                [
+                    {"date": d, "ticker": "AAPL", "score": 0.9},
+                    {"date": d, "ticker": "MSFT", "score": 0.7},
+                    {"date": d, "ticker": "NVDA", "score": 0.4},
+                    {"date": d, "ticker": "AMZN", "score": 0.2},
+                ]
+            )
+        signal = pd.DataFrame(sig_rows)
+        cfg = load_settings("config/settings.yml")
+        cfg["portfolio"]["min_weight_per_ticker"] = 0.0
+        cfg["portfolio"]["max_weight_per_ticker"] = 0.8
+        cfg["portfolio"]["tilt_strength"] = 0.2
+        cfg["backtest"]["transaction_cost_bps"] = 5
+        cfg["backtest"]["slippage_bps"] = 0
+
+        period_df, metrics_df = run_weekly_backtest(stacked, signal, config=cfg)
+        self.assertGreater(len(period_df), 0)
+        self.assertIn("excess_return", period_df.columns)
+        self.assertEqual(len(metrics_df), 1)
+        self.assertIn("strategy_cumulative_return", metrics_df.columns)
+
+    def test_build_daily_signal_table_from_model(self) -> None:
+        n = 300
+        dates = pd.date_range("2025-01-01", periods=n, freq="D")
+        close = pd.Series(200 + (pd.Series(range(n)).apply(lambda x: (x % 20) - 10)).cumsum(), dtype=float)
+        base_df = pd.DataFrame(
+            {
+                "date": dates,
+                "open": close + 0.2,
+                "high": close + 1.1,
+                "low": close - 1.2,
+                "close": close,
+                "volume": 5000,
+            }
+        )
+        model_df = build_features_and_target(base_df)
+        model_df["ticker"] = "AAPL"
+        bundle = train_baseline_model(model_df, use_recency_weighting=True, half_life_rows=60)
+        signal = build_daily_signal_table_from_pooled_predictions(
+            model_df,
+            model=bundle["model"],
+            feature_cols=bundle["feature_cols"],
+        )
+        self.assertGreater(len(signal), 0)
+        self.assertTrue({"date", "ticker", "score"}.issubset(signal.columns))
+
+
+class TestTuning(unittest.TestCase):
+    def test_validation_slice_from_training_window(self) -> None:
+        dates = pd.date_range("2020-01-01", periods=1200, freq="D")
+        df = pd.DataFrame(
+            {
+                "date": dates,
+                "ticker": ["AAPL"] * len(dates),
+                "daily_return": np.random.randn(len(dates)),
+                "ret_3d": np.random.randn(len(dates)),
+                "ret_5d": np.random.randn(len(dates)),
+                "ret_10d": np.random.randn(len(dates)),
+                "ma_5": np.random.randn(len(dates)),
+                "ma_10": np.random.randn(len(dates)),
+                "ma_20": np.random.randn(len(dates)),
+                "vol_5": np.random.randn(len(dates)),
+                "vol_10": np.random.randn(len(dates)),
+                "vol_20": np.random.randn(len(dates)),
+                "price_to_ma_5": np.random.randn(len(dates)),
+                "price_to_ma_10": np.random.randn(len(dates)),
+                "price_to_ma_20": np.random.randn(len(dates)),
+                "trend_slope_10_20": np.random.randn(len(dates)),
+                "drawdown_20": np.random.randn(len(dates)),
+                "drawdown_60": np.random.randn(len(dates)),
+                "volume_z_20": np.random.randn(len(dates)),
+                "pvt_5": np.random.randn(len(dates)),
+                "target_next_5d_positive": np.random.randint(0, 2, len(dates)),
+            }
+        )
+        fit, val = _validation_slice_from_training_window(
+            df,
+            retrain_date=pd.Timestamp("2023-01-01"),
+            validation_years=1,
+            min_validation_rows=100,
+        )
+        self.assertGreater(len(fit), 0)
+        self.assertGreater(len(val), 0)
 
 
 class TestModelQuarterlyPipeline(unittest.TestCase):

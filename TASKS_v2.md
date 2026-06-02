@@ -58,19 +58,28 @@ Move from per-symbol model training to one pooled model trained on a selected gr
 - [x] Extend YAML-backed config usage pattern to related modules (`data`, `backtest`, `app`) via namespaced sections in the same file
 
 ## Phase 2: Portfolio Construction
-- [ ] Add equal-weight baseline constructor for selected ticker group
-- [ ] Implement score-to-weight tilt logic from equal weight
-- [ ] Enforce constraints: long-only, 5%-25% per ticker, weights sum to 1.0
-- [ ] Add weekly rebalance scheduler and as-of weight generation
-- [ ] Record suggested weights and baseline weights by rebalance date
+- [x] Add equal-weight baseline constructor for selected ticker group
+- [x] Implement score-to-weight tilt logic from equal weight
+- [x] Enforce constraints: long-only, 5%-25% per ticker, weights sum to 1.0
+- [x] Add weekly rebalance scheduler and as-of weight generation
+- [x] Record suggested weights and baseline weights by rebalance date
 
 ## Phase 3: Backtesting + Benchmarking
-- [ ] Implement no-leakage portfolio backtest loop with weekly rebalancing
-- [ ] Compute benchmark returns using passive equal-weight same-universe portfolio
-- [ ] Add turnover calculation per rebalance and cumulative turnover diagnostics
-- [ ] Add transaction cost and slippage assumptions to produce cost-adjusted returns
-- [ ] Evaluate outperformance as excess return over equal-weight benchmark
-- [ ] Ensure benchmark and strategy use the same selected ticker universe on each date
+- [x] Implement no-leakage portfolio backtest loop with weekly rebalancing
+- [x] Compute benchmark returns using passive equal-weight same-universe portfolio
+- [x] Add turnover calculation per rebalance and cumulative turnover diagnostics
+- [x] Add transaction cost and slippage assumptions to produce cost-adjusted returns
+- [x] Evaluate outperformance as excess return over equal-weight benchmark
+- [x] Ensure benchmark and strategy use the same selected ticker universe on each date
+
+## Phase 3.5: Walk-Forward Tuning
+- [ ] Add time-aware quarterly walk-forward tuning pipeline (no random CV)
+- [ ] Tune LightGBM parameter grid per retrain date using validation slice before deployment
+- [ ] Tune decision threshold grid jointly with model params
+- [ ] Select best config by portfolio objective (default: excess cumulative return; tie-break by strategy Sharpe)
+- [ ] Retrain final quarterly model on full pre-retrain window using chosen config
+- [ ] Save tuned registry + tuned parameter/threshold selection artifacts
+- [ ] Add tests for tuning split logic and pipeline sanity
 
 ## Phase 4: App + Reporting
 - [ ] Add group ticker selection input to app UI

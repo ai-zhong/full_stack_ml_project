@@ -35,11 +35,40 @@ portfolio:
   benchmark: equal_weight_same_universe
   rebalance_cadence: weekly
   long_only: true
-  min_weight_per_ticker: 0.05
+  min_weight_per_ticker: 0.0
   max_weight_per_ticker: 0.25
   weight_mapping: tilt_from_equal
+  tilt_strength: 0.20
+  quantile_selection:
+    enabled: false
+    activation_universe_size: 50
+    top_quantile: 0.20
 
 backtest:
   benchmark_mode: equal_weight_same_universe
   transaction_cost_bps: 10
   slippage_bps: 0
+
+tuning:
+  enabled: true
+  validation_years: 1
+  objective: excess_cumulative_return
+  min_validation_rows: 2000
+  param_grid:
+    - n_estimators: 200
+      learning_rate: 0.1
+      num_leaves: 31
+      subsample: 0.9
+      colsample_bytree: 0.9
+      random_state: 42
+      n_jobs: -1
+      verbosity: -1
+    - n_estimators: 300
+      learning_rate: 0.05
+      num_leaves: 63
+      subsample: 0.9
+      colsample_bytree: 0.9
+      random_state: 42
+      n_jobs: -1
+      verbosity: -1
+  threshold_grid: [0.50]

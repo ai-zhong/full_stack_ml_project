@@ -46,34 +46,41 @@ DEFAULT_FEATURE_COLS = [
     "pvt_5",
 ]
 
-MODEL_DIR = Path("outputs") / "models"
-MODEL_REGISTRY_FILE = MODEL_DIR / "quarterly_model_registry.csv"
-POOLED_MODEL_REGISTRY_FILE = MODEL_DIR / "pooled_quarterly_model_registry.csv"
-
-DEFAULT_MODELING_SCOPE = "per_symbol"
-DEFAULT_TRAIN_LOOKBACK_YEARS = 5
-DEFAULT_RETRAIN_CADENCE = "quarterly"
-DEFAULT_IN_QUARTER_MODEL_POLICY = "freeze_model_and_threshold"
-DEFAULT_FIXED_CLASSIFICATION_THRESHOLD = 0.5
-DEFAULT_USE_RECENCY_WEIGHTING = True
-DEFAULT_RECENCY_HALF_LIFE_ROWS = 252
 
 
 class ModelPipelineError(Exception):
     """Raised when train/evaluate/save/load steps fail."""
 
 
-def get_default_training_policy() -> dict[str, Any]:
-    """Return repository-level modeling defaults."""
+def _policy_from_config(config: dict[str, Any] | None = None) -> dict[str, Any]:
+    cfg = config or load_settings()
+    model_cfg = cfg["model"]
     return {
-        "modeling_scope": DEFAULT_MODELING_SCOPE,
-        "train_lookback_years": DEFAULT_TRAIN_LOOKBACK_YEARS,
-        "retrain_cadence": DEFAULT_RETRAIN_CADENCE,
-        "in_quarter_policy": DEFAULT_IN_QUARTER_MODEL_POLICY,
-        "fixed_threshold": DEFAULT_FIXED_CLASSIFICATION_THRESHOLD,
-        "use_recency_weighting": DEFAULT_USE_RECENCY_WEIGHTING,
-        "half_life_rows": DEFAULT_RECENCY_HALF_LIFE_ROWS,
+        "modeling_scope": "per_symbol",
+        "train_lookback_years": int(model_cfg["train_lookback_years"]),
+        "retrain_cadence": str(model_cfg["retrain_cadence"]),
+        "in_quarter_policy": str(model_cfg["in_quarter_policy"]),
+        "fixed_threshold": float(model_cfg["fixed_threshold"]),
+        "use_recency_weighting": bool(model_cfg["recency_weighting"]["enabled"]),
+        "half_life_rows": int(model_cfg["recency_weighting"]["half_life_rows"]),
     }
+
+
+def _artifact_paths_from_config(config: dict[str, Any] | None = None) -> dict[str, Path]:
+    cfg = config or load_settings()
+    model_dir = Path(str(cfg["model"]["artifacts"]["model_dir"]))
+    pooled_registry = Path(str(cfg["model"]["artifacts"]["pooled_registry_file"]))
+    per_symbol_registry = model_dir / "quarterly_model_registry.csv"
+    return {
+        "model_dir": model_dir,
+        "pooled_registry_file": pooled_registry,
+        "per_symbol_registry_file": per_symbol_registry,
+    }
+
+
+def get_default_training_policy() -> dict[str, Any]:
+    """Return repository-level modeling policy from centralized config."""
+    return _policy_from_config()
 
 
 def get_v2_training_policy(config: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -180,7 +187,7 @@ def build_quarter_schedule(df: pd.DataFrame) -> pd.DataFrame:
 def select_training_window_for_retrain(
     df: pd.DataFrame,
     retrain_date: str | pd.Timestamp,
-    lookback_years: int = DEFAULT_TRAIN_LOOKBACK_YEARS,
+    lookback_years: int | None = None,
     feature_cols: list[str] | None = None,
     target_col: str = TARGET_COL,
 ) -> pd.DataFrame:
@@ -188,6 +195,8 @@ def select_training_window_for_retrain(
     feature_cols = feature_cols or DEFAULT_FEATURE_COLS
     clean_df = _validate_training_input(df, feature_cols, target_col)
 
+    if lookback_years is None:
+        lookback_years = int(_policy_from_config()["train_lookback_years"])
     if lookback_years <= 0:
         raise ModelPipelineError("lookback_years must be > 0.")
 
@@ -213,10 +222,12 @@ def select_training_window_for_retrain(
 
 def build_exponential_recency_weights(
     n_rows: int,
-    half_life_rows: int = DEFAULT_RECENCY_HALF_LIFE_ROWS,
+    half_life_rows: int | None = None,
 ) -> np.ndarray:
     if n_rows <= 0:
         raise ModelPipelineError("n_rows must be > 0 for weight creation.")
+    if half_life_rows is None:
+        half_life_rows = int(_policy_from_config()["half_life_rows"])
     if half_life_rows <= 0:
         raise ModelPipelineError("half_life_rows must be > 0.")
 
@@ -230,10 +241,17 @@ def train_baseline_model(
     df: pd.DataFrame,
     feature_cols: list[str] | None = None,
     target_col: str = TARGET_COL,
-    lookback_years: int = DEFAULT_TRAIN_LOOKBACK_YEARS,
-    use_recency_weighting: bool = DEFAULT_USE_RECENCY_WEIGHTING,
-    half_life_rows: int = DEFAULT_RECENCY_HALF_LIFE_ROWS,
+    lookback_years: int | None = None,
+    use_recency_weighting: bool | None = None,
+    half_life_rows: int | None = None,
 ) -> dict[str, Any]:
+    pol = _policy_from_config()
+    if lookback_years is None:
+        lookback_years = int(pol["train_lookback_years"])
+    if use_recency_weighting is None:
+        use_recency_weighting = bool(pol["use_recency_weighting"])
+    if half_life_rows is None:
+        half_life_rows = int(pol["half_life_rows"])
     feature_cols = feature_cols or DEFAULT_FEATURE_COLS
     clean_df = _validate_training_input(df, feature_cols, target_col)
     latest_date = pd.to_datetime(clean_df["date"]).max() + pd.Timedelta(days=1)
@@ -274,7 +292,7 @@ def train_baseline_model(
         "use_recency_weighting": use_recency_weighting,
         "half_life_rows": half_life_rows,
         "sample_weight_train": sample_weight_train,
-        "fixed_threshold": DEFAULT_FIXED_CLASSIFICATION_THRESHOLD,
+        "fixed_threshold": float(pol["fixed_threshold"]),
     }
 
 
@@ -298,11 +316,18 @@ def train_model_for_retrain_date(
     retrain_date: str | pd.Timestamp,
     feature_cols: list[str] | None = None,
     target_col: str = TARGET_COL,
-    lookback_years: int = DEFAULT_TRAIN_LOOKBACK_YEARS,
-    use_recency_weighting: bool = DEFAULT_USE_RECENCY_WEIGHTING,
-    half_life_rows: int = DEFAULT_RECENCY_HALF_LIFE_ROWS,
+    lookback_years: int | None = None,
+    use_recency_weighting: bool | None = None,
+    half_life_rows: int | None = None,
 ) -> dict[str, Any]:
     """Train one model snapshot using rows before retrain_date."""
+    pol = _policy_from_config()
+    if lookback_years is None:
+        lookback_years = int(pol["train_lookback_years"])
+    if use_recency_weighting is None:
+        use_recency_weighting = bool(pol["use_recency_weighting"])
+    if half_life_rows is None:
+        half_life_rows = int(pol["half_life_rows"])
     feature_cols = feature_cols or DEFAULT_FEATURE_COLS
     train_df = select_training_window_for_retrain(
         model_df,
@@ -340,7 +365,7 @@ def train_model_for_retrain_date(
         "use_recency_weighting": use_recency_weighting,
         "half_life_rows": half_life_rows,
         "sample_weight_train": sample_weight_train,
-        "fixed_threshold": DEFAULT_FIXED_CLASSIFICATION_THRESHOLD,
+        "fixed_threshold": float(pol["fixed_threshold"]),
     }
 
 
@@ -349,13 +374,22 @@ def train_pooled_lightgbm_for_retrain_date(
     retrain_date: str | pd.Timestamp,
     feature_cols: list[str] | None = None,
     target_col: str = TARGET_COL,
-    lookback_years: int = DEFAULT_TRAIN_LOOKBACK_YEARS,
-    use_recency_weighting: bool = DEFAULT_USE_RECENCY_WEIGHTING,
-    half_life_rows: int = DEFAULT_RECENCY_HALF_LIFE_ROWS,
+    lookback_years: int | None = None,
+    use_recency_weighting: bool | None = None,
+    half_life_rows: int | None = None,
     lightgbm_params: dict[str, Any] | None = None,
-    fixed_threshold: float = DEFAULT_FIXED_CLASSIFICATION_THRESHOLD,
+    fixed_threshold: float | None = None,
 ) -> dict[str, Any]:
     """Train one pooled LightGBM model snapshot using rows before retrain_date."""
+    pol = _policy_from_config()
+    if lookback_years is None:
+        lookback_years = int(pol["train_lookback_years"])
+    if use_recency_weighting is None:
+        use_recency_weighting = bool(pol["use_recency_weighting"])
+    if half_life_rows is None:
+        half_life_rows = int(pol["half_life_rows"])
+    if fixed_threshold is None:
+        fixed_threshold = float(pol["fixed_threshold"])
     feature_cols = feature_cols or DEFAULT_FEATURE_COLS
     train_df = select_training_window_for_retrain(
         model_df,
@@ -418,15 +452,18 @@ def save_quarterly_model_snapshot(
     deploy_start: str | pd.Timestamp,
     deploy_end: str | pd.Timestamp,
     bundle: dict[str, Any],
-    registry_path: Path = MODEL_REGISTRY_FILE,
+    registry_path: Path | None = None,
 ) -> dict[str, Any]:
     """Persist model artifact + metadata row for one quarterly snapshot."""
     if "model" not in bundle or bundle["model"] is None:
         raise ModelPipelineError("Bundle must include a trained model.")
 
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    art = _artifact_paths_from_config()
+    model_dir = art["model_dir"]
+    registry_path = registry_path or art["per_symbol_registry_file"]
+    model_dir.mkdir(parents=True, exist_ok=True)
     model_filename = _quarterly_model_filename(symbol=symbol, quarter_id=quarter_id)
-    model_path = MODEL_DIR / model_filename
+    model_path = model_dir / model_filename
     joblib.dump(bundle["model"], model_path)
 
     train_df = bundle["train_df"]
@@ -478,13 +515,16 @@ def save_quarterly_pooled_model_snapshot(
     deploy_start: str | pd.Timestamp,
     deploy_end: str | pd.Timestamp,
     bundle: dict[str, Any],
-    registry_path: Path = POOLED_MODEL_REGISTRY_FILE,
-    model_dir: Path = MODEL_DIR,
+    registry_path: Path | None = None,
+    model_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Persist pooled quarterly model artifact + metadata row."""
     if "model" not in bundle or bundle["model"] is None:
         raise ModelPipelineError("Bundle must include a trained pooled model.")
 
+    art = _artifact_paths_from_config()
+    registry_path = registry_path or art["pooled_registry_file"]
+    model_dir = model_dir or art["model_dir"]
     model_dir.mkdir(parents=True, exist_ok=True)
     model_filename = _quarterly_pooled_model_filename(quarter_id=quarter_id)
     model_path = model_dir / model_filename
@@ -543,12 +583,20 @@ def train_and_save_quarterly_models_for_symbol(
     symbol: str,
     feature_cols: list[str] | None = None,
     target_col: str = TARGET_COL,
-    lookback_years: int = DEFAULT_TRAIN_LOOKBACK_YEARS,
-    use_recency_weighting: bool = DEFAULT_USE_RECENCY_WEIGHTING,
-    half_life_rows: int = DEFAULT_RECENCY_HALF_LIFE_ROWS,
-    registry_path: Path = MODEL_REGISTRY_FILE,
+    lookback_years: int | None = None,
+    use_recency_weighting: bool | None = None,
+    half_life_rows: int | None = None,
+    registry_path: Path | None = None,
 ) -> pd.DataFrame:
     """Train and persist one model per quarter for a symbol."""
+    pol = _policy_from_config()
+    if lookback_years is None:
+        lookback_years = int(pol["train_lookback_years"])
+    if use_recency_weighting is None:
+        use_recency_weighting = bool(pol["use_recency_weighting"])
+    if half_life_rows is None:
+        half_life_rows = int(pol["half_life_rows"])
+    registry_path = registry_path or _artifact_paths_from_config()["per_symbol_registry_file"]
     feature_cols = feature_cols or DEFAULT_FEATURE_COLS
     clean_df = _validate_training_input(model_df, feature_cols, target_col)
     schedule = build_quarter_schedule(clean_df)
@@ -646,9 +694,10 @@ def train_and_save_quarterly_pooled_lightgbm_models(
 def resolve_latest_model_snapshot_asof(
     symbol: str,
     as_of_date: str | pd.Timestamp,
-    registry_path: Path = MODEL_REGISTRY_FILE,
+    registry_path: Path | None = None,
 ) -> dict[str, Any]:
     """Return latest available model snapshot metadata/model as-of a date."""
+    registry_path = registry_path or _artifact_paths_from_config()["per_symbol_registry_file"]
     if not registry_path.exists():
         raise ModelPipelineError(f"Quarterly model registry not found: {registry_path}")
 
@@ -686,11 +735,12 @@ def resolve_latest_model_snapshot_asof(
 def generate_daily_prediction_table(
     model_df: pd.DataFrame,
     symbol: str,
-    registry_path: Path = MODEL_REGISTRY_FILE,
+    registry_path: Path | None = None,
     start_date: str | pd.Timestamp | None = None,
     end_date: str | pd.Timestamp | None = None,
 ) -> pd.DataFrame:
     """Generate daily predictions using latest available quarterly snapshot as-of each day."""
+    registry_path = registry_path or _artifact_paths_from_config()["per_symbol_registry_file"]
     clean_df = _validate_training_input(model_df, DEFAULT_FEATURE_COLS, TARGET_COL)
 
     if start_date is not None:
@@ -730,7 +780,7 @@ def generate_daily_prediction_table(
             raise ModelPipelineError("Loaded model does not support predict_proba.")
 
         prob = float(model.predict_proba(x_row)[0][1])
-        threshold = float(snapshot.get("fixed_threshold", DEFAULT_FIXED_CLASSIFICATION_THRESHOLD))
+        threshold = float(snapshot.get("fixed_threshold", _policy_from_config()["fixed_threshold"]))
         pred_val = int(prob >= threshold)
         out_rows.append(
             {
@@ -843,16 +893,18 @@ def save_model(model: Any, ticker: str = "AAPL", filename: str | None = None) ->
     if model is None:
         raise ModelPipelineError("Cannot save None model.")
 
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    model_dir = _artifact_paths_from_config()["model_dir"]
+    model_dir.mkdir(parents=True, exist_ok=True)
     final_filename = filename or _model_filename_for_ticker(ticker)
-    path = MODEL_DIR / final_filename
+    path = model_dir / final_filename
     joblib.dump(model, path)
     return path
 
 
 def load_model(ticker: str = "AAPL", filename: str | None = None) -> Any:
     final_filename = filename or _model_filename_for_ticker(ticker)
-    path = MODEL_DIR / final_filename
+    model_dir = _artifact_paths_from_config()["model_dir"]
+    path = model_dir / final_filename
     if not path.exists():
         raise ModelPipelineError(f"Model file not found: {path}")
     return joblib.load(path)

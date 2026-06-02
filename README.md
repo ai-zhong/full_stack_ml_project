@@ -36,6 +36,7 @@ Validation requirement for V2:
 - outperformance claims require a cost-adjusted, strict no-leakage backtest
 
 Detailed V2 checklist is tracked in `TASKS_v2.md`.
+Next-iteration signal-alignment roadmap is tracked in `TASKS_v3_signal_alignment.md`.
 
 ## Quick Start
 
@@ -73,8 +74,9 @@ pip install -r requirements.txt scikit-learn==1.8.0
 ├── logs/
 ├── README.md
 ├── PROJECT_SPEC.md
-├── TASKS.md
+├── TASKS_v1.md
 ├── TASKS_v2.md
+├── TASKS_v3_signal_alignment.md
 ├── requirements.txt
 └── .gitignore
 ```
